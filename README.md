@@ -1,5 +1,10 @@
 # Hybrid PDF Viewer for Android
 
+[![GitHub release](https://img.shields.io/github/v/release/TaiseiFVD/hybrid-pdf-viewer?include_prereleases&label=Latest%20Release)](https://github.com/TaiseiFVD/hybrid-pdf-viewer/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+> 📥 **最新のアプリ (APK) のダウンロードは [Releases ページ](https://github.com/TaiseiFVD/hybrid-pdf-viewer/releases) から行えます。**
+
 **Hybrid PDF Viewer** は、「漫画・書籍の読書」と「電子部品のデータシート・回路図・取扱説明書の閲覧」という2つの異なる用途を1つのアプリで高次元に両立する Android 向けハイブリッド PDF・画像ビューワーです。本アプリはAI支援（Antigravity + Gemini Argon）を活用して開発しました。
 
 ---
