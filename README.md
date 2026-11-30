@@ -1,6 +1,8 @@
 # Hybrid PDF Viewer for Android
 
 **Hybrid PDF Viewer** は、「漫画・書籍の読書」と「電子部品のデータシート・回路図・取扱説明書の閲覧」という2つの異なる用途を1つのアプリで高次元に両立する Android 向けハイブリッド PDF・画像ビューワーです。
+このアプリはAI支援によるコーディングを行っています。
+使用ツール:Antigravity + Gemini Argon
 
 ---
 
