@@ -350,12 +350,16 @@ class DocumentRepository(
      * 読書位置（最終閲覧ページ・最終閲覧日時）を保存
      * 画面を閉じる直前の呼び出しでも確実にDBへ書き込まれるよう NonCancellable を適用
      */
-    suspend fun saveReadingProgress(uri: String, pageIndex: Int) =
+    suspend fun saveReadingProgress(
+        uri: String,
+        pageIndex: Int,
+        timestamp: Long = System.currentTimeMillis()
+    ) =
         withContext(Dispatchers.IO + kotlinx.coroutines.NonCancellable) {
             documentDao.updateReadingProgress(
                 uri = uri,
                 lastReadPage = pageIndex.coerceAtLeast(0),
-                timestamp = System.currentTimeMillis()
+                timestamp = timestamp
             )
         }
 

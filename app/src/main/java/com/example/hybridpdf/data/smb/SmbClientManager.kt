@@ -339,6 +339,7 @@ object SmbClientManager {
             }
         }
         migrateLocalCacheFile(context, oldSmbUrl, newSmbUrl)
+        SmbNasCacheManager.migrateNasCacheOnRename(context, oldSmbUrl, newSmbUrl)
         newSmbUrl
     }
 
@@ -358,6 +359,7 @@ object SmbClientManager {
             }
         }
         migrateLocalCacheFile(context, sourceSmbUrl, destSmbUrl)
+        SmbNasCacheManager.migrateNasCacheOnMove(context, sourceSmbUrl, destSmbUrl)
         destSmbUrl
     }
 
@@ -368,6 +370,7 @@ object SmbClientManager {
             }
         }
         deleteLocalCacheFile(context, smbUrl)
+        SmbNasCacheManager.deleteNasCacheForDocument(context, smbUrl)
     }
 
     suspend fun createSmbSubfolder(
@@ -413,6 +416,136 @@ object SmbClientManager {
                 dirFile.delete()
             }
         }
+    }
+
+    // =========================================================================
+    // NAS (SMB) キャッシュ読み書き用 低レベル I/O ヘルパー（ベストエフォート）
+    // =========================================================================
+
+    /**
+     * SMB上の軽量ファイル（JSON・WebP等）をバイト配列として読み込む。
+     * 存在しない場合や読み取り失敗時は null を返す。
+     */
+    suspend fun readSmbFileBytes(
+        context: Context,
+        smbUrl: String,
+        maxBytes: Int = 8 * 1024 * 1024
+    ): ByteArray? = withContext(Dispatchers.IO) {
+        runCatching {
+            withAuthenticatedSmbFile(context, smbUrl) { smbFile, _ ->
+                if (!smbFile.exists() || smbFile.isDirectory) return@withAuthenticatedSmbFile null
+                val len = runCatching { smbFile.length() }.getOrDefault(0L)
+                if (len <= 0L || len > maxBytes) return@withAuthenticatedSmbFile null
+                smbFile.inputStream.use { input ->
+                    input.readBytes()
+                }
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * SMB上の指定URLへバイト配列を書き込む（必要に応じて親ディレクトリを自動作成）。
+     * 読み取り専用共有やネットワーク障害時は例外を外に投げず false を返す。
+     */
+    suspend fun writeSmbFileBytes(
+        context: Context,
+        smbUrl: String,
+        data: ByteArray,
+        createParentDir: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (data.isEmpty()) return@withContext false
+        runCatching {
+            val cleanUrl = smbUrl.trimEnd('/')
+            val parentDirUrl = "${cleanUrl.substringBeforeLast('/')}/"
+            withAuthenticatedSmbFile(context, cleanUrl) { targetFile, cifsCtx ->
+                if (createParentDir) {
+                    SmbFile(parentDirUrl, cifsCtx).use { parentDir ->
+                        if (!parentDir.exists()) {
+                            parentDir.mkdirs()
+                        }
+                    }
+                }
+                val tempUrl = "$cleanUrl.tmp"
+                val wroteViaTemp = runCatching {
+                    SmbFile(tempUrl, cifsCtx).use { tmpFile ->
+                        tmpFile.outputStream.use { out ->
+                            out.write(data)
+                            out.flush()
+                        }
+                        if (targetFile.exists()) {
+                            runCatching { targetFile.delete() }
+                        }
+                        tmpFile.renameTo(targetFile)
+                    }
+                    true
+                }.getOrDefault(false)
+
+                if (!wroteViaTemp) {
+                    // 一部NASでrenameTo上書きが制限される場合のフォールバック直接書き込み
+                    runCatching {
+                        SmbFile(tempUrl, cifsCtx).use { tmp ->
+                            if (tmp.exists()) tmp.delete()
+                        }
+                    }
+                    targetFile.outputStream.use { out ->
+                        out.write(data)
+                        out.flush()
+                    }
+                }
+                true
+            }
+        }.onFailure { e ->
+            android.util.Log.d("SmbClientManager", "NAS cache write skipped ($smbUrl): ${e.message}")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * SMB上のファイルを静かに削除する（存在しない・失敗時は false）
+     */
+    suspend fun deleteSmbFileQuietly(context: Context, smbUrl: String): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                withAuthenticatedSmbFile(context, smbUrl) { smbFile, _ ->
+                    if (smbFile.exists() && !smbFile.isDirectory) {
+                        smbFile.delete()
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }.getOrDefault(false)
+        }
+
+    /**
+     * SMB上のファイルを静かにリネーム・移動する（必要に応じて移動先親ディレクトリも作成）
+     */
+    suspend fun renameSmbFileQuietly(
+        context: Context,
+        oldSmbUrl: String,
+        newSmbUrl: String,
+        createDestParentDir: Boolean = true
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (oldSmbUrl == newSmbUrl) return@withContext true
+        runCatching {
+            val destParentUrl = "${newSmbUrl.trimEnd('/').substringBeforeLast('/')}/"
+            withAuthenticatedSmbFile(context, oldSmbUrl) { oldFile, cifsCtx ->
+                if (!oldFile.exists()) return@withAuthenticatedSmbFile false
+                if (createDestParentDir) {
+                    SmbFile(destParentUrl, cifsCtx).use { parentDir ->
+                        if (!parentDir.exists()) {
+                            parentDir.mkdirs()
+                        }
+                    }
+                }
+                SmbFile(newSmbUrl, cifsCtx).use { destFile ->
+                    if (destFile.exists()) {
+                        runCatching { destFile.delete() }
+                    }
+                    oldFile.renameTo(destFile)
+                }
+                true
+            }
+        }.getOrDefault(false)
     }
 
     /**

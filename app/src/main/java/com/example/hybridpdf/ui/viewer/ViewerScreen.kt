@@ -1059,21 +1059,48 @@ private fun PdfSpreadOrSinglePageView(
     var scale by remember(uiState.documentUri, slot.slotIndex) { mutableFloatStateOf(1f) }
     var offsetX by remember(uiState.documentUri, slot.slotIndex) { mutableFloatStateOf(0f) }
     var offsetY by remember(uiState.documentUri, slot.slotIndex) { mutableFloatStateOf(0f) }
+    var verticalZoomRevision by remember(uiState.documentUri, slot.slotIndex) { mutableStateOf(0) }
+    val latestOnZoomChanged by rememberUpdatedState(onZoomChanged)
+    val verticalImageBitmap = remember(bmp) {
+        if (bmp != null && !bmp.isRecycled) bmp.asImageBitmap() else null
+    }
+
+    LaunchedEffect(verticalZoomRevision) {
+        if (verticalZoomRevision > 0) {
+            kotlinx.coroutines.delay(350L)
+            latestOnZoomChanged(scale, offsetX, offsetY)
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .pointerInput(uiState.readingDirection, slot.slotIndex) {
                 detectTapGestures(
-                    onDoubleTap = {
+                    onDoubleTap = { tapOffset ->
                         if (scale > 1.05f) {
                             scale = 1f
                             offsetX = 0f
                             offsetY = 0f
                         } else {
-                            scale = 2.5f
+                            val targetScale = 2.5f
+                            val (nextX, nextY) = calculateAnchoredZoomOffset(
+                                currentOffsetX = offsetX,
+                                currentOffsetY = offsetY,
+                                oldScale = scale,
+                                newScale = targetScale,
+                                pivotX = tapOffset.x,
+                                pivotY = tapOffset.y,
+                                containerWidth = size.width.toFloat(),
+                                containerHeight = size.height.toFloat()
+                            )
+                            val maxDx = (size.width * (targetScale - 1f)) / 2f
+                            val maxDy = (size.height * (targetScale - 1f)) / 2f
+                            scale = targetScale
+                            offsetX = nextX.coerceIn(-maxDx, maxDx)
+                            offsetY = nextY.coerceIn(-maxDy, maxDy)
                         }
-                        onZoomChanged(scale, offsetX, offsetY)
+                        latestOnZoomChanged(scale, offsetX, offsetY)
                     },
                     onTap = { tapOffset: Offset ->
                         val width = size.width.toFloat().coerceAtLeast(1f)
@@ -1089,19 +1116,34 @@ private fun PdfSpreadOrSinglePageView(
             .then(
                 if (scale > 1.01f) {
                     Modifier.pointerInput(slot.slotIndex) {
-                        detectTransformGestures { _, pan, zoom, _ ->
-                            val newScale = (scale * zoom).coerceIn(1f, 8f)
+                        detectTransformGestures { centroid, pan, zoom, _ ->
+                            val oldScale = scale
+                            val newScale = (oldScale * zoom).coerceIn(1f, 8f)
                             scale = newScale
                             if (newScale > 1.01f) {
+                                val prevPivotX = centroid.x - pan.x
+                                val prevPivotY = centroid.y - pan.y
+                                val (rawX, rawY) = calculateAnchoredZoomOffset(
+                                    currentOffsetX = offsetX,
+                                    currentOffsetY = offsetY,
+                                    oldScale = oldScale,
+                                    newScale = newScale,
+                                    pivotX = prevPivotX,
+                                    pivotY = prevPivotY,
+                                    containerWidth = size.width.toFloat(),
+                                    containerHeight = size.height.toFloat(),
+                                    panX = pan.x,
+                                    panY = pan.y
+                                )
                                 val maxDx = (size.width * (newScale - 1f)) / 2f
                                 val maxDy = (size.height * (newScale - 1f)) / 2f
-                                offsetX = (offsetX + pan.x).coerceIn(-maxDx, maxDx)
-                                offsetY = (offsetY + pan.y).coerceIn(-maxDy, maxDy)
+                                offsetX = rawX.coerceIn(-maxDx, maxDx)
+                                offsetY = rawY.coerceIn(-maxDy, maxDy)
                             } else {
                                 offsetX = 0f
                                 offsetY = 0f
                             }
-                            onZoomChanged(scale, offsetX, offsetY)
+                            verticalZoomRevision++
                         }
                     }
                 } else {
@@ -1110,9 +1152,9 @@ private fun PdfSpreadOrSinglePageView(
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (bmp != null && !bmp.isRecycled) {
+        if (verticalImageBitmap != null && bmp != null && !bmp.isRecycled) {
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = verticalImageBitmap,
                 contentDescription = "Page ${slot.displayPageNumbers()}",
                 contentScale = ContentScale.FillWidth,
                 modifier = Modifier

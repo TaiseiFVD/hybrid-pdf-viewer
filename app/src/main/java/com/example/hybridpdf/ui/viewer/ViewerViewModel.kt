@@ -15,6 +15,9 @@ import androidx.lifecycle.viewModelScope
 import com.example.hybridpdf.data.local.entity.DocumentEntity
 import com.example.hybridpdf.data.local.entity.ViewerProfileEntity
 import com.example.hybridpdf.data.repository.DocumentRepository
+import com.example.hybridpdf.data.smb.SmbClientManager
+import com.example.hybridpdf.data.smb.SmbNasCacheManager
+import com.example.hybridpdf.data.smb.SmbNasCacheSpec
 import com.example.hybridpdf.pdf.PdfOutlineNode
 import com.example.hybridpdf.pdf.PdfRenderSession
 import com.example.hybridpdf.pdf.PdfSearchHit
@@ -147,8 +150,22 @@ class ViewerViewModel(
 
     private var renderSession: PdfRenderSession? = null
     private var seriesVolumes: List<DocumentEntity> = emptyList()
+    private var currentLastReadTimestamp: Long = 0L
+    private var hasPendingNasSync: Boolean = false
+    private var latestZoomScale: Float = 1.0f
+    private var latestPanOffsetX: Float = 0.0f
+    private var latestPanOffsetY: Float = 0.0f
     private var prefetchJob: Job? = null
     private var searchJob: Job? = null
+    private var nasSyncDebounceJob: Job? = null
+    private var zoomPersistDebounceJob: Job? = null
+
+    companion object {
+        // 操作停止後に NAS へ軽量 JSON（読書位置＋表示設定）を書き出すまでのデバウンス時間
+        private const val NAS_SYNC_DEBOUNCE_MS = 5_000L
+        // ピンチ・パン操作後のプロファイルDB保存デバウンス時間
+        private const val ZOOM_PERSIST_DEBOUNCE_MS = 400L
+    }
 
     private var viewportWidthPx: Int = 1080
     private var viewportHeightPx: Int = 1920
@@ -174,6 +191,10 @@ class ViewerViewModel(
         transitionMessage: String? = null
     ) {
         viewModelScope.launch {
+            // 別ドキュメントへ切り替える前に、未永続化のズーム状態・NAS未送信変更をフラッシュ
+            flushPendingZoomPersist()
+            flushPendingNasSync()
+
             _uiState.update {
                 it.copy(
                     isLoading = true,
@@ -188,6 +209,13 @@ class ViewerViewModel(
 
             prefetchJob?.cancel()
             searchJob?.cancel()
+            nasSyncDebounceJob?.cancel()
+            zoomPersistDebounceJob?.cancel()
+            hasPendingNasSync = false
+            currentLastReadTimestamp = 0L
+            latestZoomScale = 1.0f
+            latestPanOffsetX = 0.0f
+            latestPanOffsetY = 0.0f
             synchronized(pageBitmapCache) {
                 pageBitmapCache.evictAll()
             }
@@ -199,7 +227,7 @@ class ViewerViewModel(
             val parsedUri = Uri.parse(documentUri)
             val docEntity = repository.getDocumentByUri(documentUri)
                 ?: repository.registerSinglePdfUri(parsedUri)
-            val profile = repository.getOrCreateViewerProfile(documentUri)
+            val localProfile = repository.getOrCreateViewerProfile(documentUri)
 
             val session = PdfRenderSession.open(appContext, parsedUri)
             if (session == null || session.pageCount <= 0) {
@@ -214,11 +242,51 @@ class ViewerViewModel(
             renderSession = session
 
             val totalPages = session.pageCount
+            val isSmbDoc = SmbClientManager.isSmbUri(documentUri)
+
+            // NAS (SMB) ファイルの場合、NAS 上の軽量 JSON (読書位置 + 表示設定) とタイムスタンプを比較して新旧判定
+            var effectiveProfile = localProfile
+            var effectiveLastReadPage = docEntity.lastReadPage
+            var effectiveTimestamp = docEntity.lastReadTimestamp
+            var shouldPushToNas = false
+
+            if (isSmbDoc) {
+                val nasState = SmbNasCacheManager.loadSyncState(appContext, parsedUri)
+                when (SmbNasCacheSpec.resolveSyncDirection(docEntity.lastReadTimestamp, nasState)) {
+                    SmbNasCacheSpec.SyncDirection.APPLY_NAS_TO_LOCAL -> {
+                        val remote = nasState!!
+                        effectiveProfile = SmbNasCacheManager.toViewerProfileEntity(documentUri, remote)
+                        effectiveLastReadPage = remote.lastReadPage
+                        effectiveTimestamp = remote.lastReadTimestamp
+                        // NAS 側の最新設定を端末 DB へ取り込む
+                        repository.updateViewerProfile(effectiveProfile)
+                    }
+                    SmbNasCacheSpec.SyncDirection.PUSH_LOCAL_TO_NAS -> {
+                        if (effectiveTimestamp <= 0L) {
+                            effectiveTimestamp = System.currentTimeMillis()
+                        }
+                        shouldPushToNas = true
+                    }
+                    SmbNasCacheSpec.SyncDirection.ALREADY_IN_SYNC -> {
+                        // 既に同期済みのため追加の NAS 書き込みは不要
+                    }
+                }
+            } else {
+                effectiveTimestamp = System.currentTimeMillis()
+            }
+
             val resumePage = when {
                 startFromFirstPage -> 0
                 startFromLastPage -> (totalPages - 1).coerceAtLeast(0)
-                else -> docEntity.lastReadPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+                else -> effectiveLastReadPage.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
             }
+
+            // 巻跨ぎ等で開始ページが明示変更された場合は現在時刻で上書き同期対象とする
+            if (isSmbDoc && (startFromFirstPage || startFromLastPage) && resumePage != effectiveLastReadPage) {
+                effectiveTimestamp = System.currentTimeMillis()
+                shouldPushToNas = true
+            }
+            currentLastReadTimestamp = effectiveTimestamp
 
             val volumes = if (!docEntity.seriesId.isNullOrBlank()) {
                 repository.getSeriesVolumes(docEntity.seriesId)
@@ -232,11 +300,14 @@ class ViewerViewModel(
                 volumes[currentVolIdx + 1]
             } else null
 
-            val parsedPageRotations = parsePageRotations(profile.pageRotationsJson)
-            val (parsedSplitAll, parsedSplitPages, parsedJoinPages) = parseSplitAndJoinConfig(profile.pageRotationsJson)
-            val restoredPin = if (profile.pinnedPageIndex in 0 until totalPages) {
-                profile.pinnedPageIndex
+            val parsedPageRotations = parsePageRotations(effectiveProfile.pageRotationsJson)
+            val (parsedSplitAll, parsedSplitPages, parsedJoinPages) = parseSplitAndJoinConfig(effectiveProfile.pageRotationsJson)
+            val restoredPin = if (effectiveProfile.pinnedPageIndex in 0 until totalPages) {
+                effectiveProfile.pinnedPageIndex
             } else null
+            latestZoomScale = effectiveProfile.zoomScale
+            latestPanOffsetX = effectiveProfile.panOffsetX
+            latestPanOffsetY = effectiveProfile.panOffsetY
 
             _uiState.update {
                 it.copy(
@@ -245,19 +316,19 @@ class ViewerViewModel(
                     title = docEntity.title,
                     totalPages = totalPages,
                     currentPage = resumePage,
-                    readingDirection = ReadingDirection.fromCode(profile.readingDirection),
-                    isSpreadEnabled = profile.isSpreadEnabled,
-                    isCoverOffset = profile.isCoverOffset,
-                    rotationAngle = profile.rotationAngle,
+                    readingDirection = ReadingDirection.fromCode(effectiveProfile.readingDirection),
+                    isSpreadEnabled = effectiveProfile.isSpreadEnabled,
+                    isCoverOffset = effectiveProfile.isCoverOffset,
+                    rotationAngle = effectiveProfile.rotationAngle,
                     pageSpecificRotations = parsedPageRotations,
                     isAllPagesSplitSpread = parsedSplitAll,
                     pageSpecificSplitSpreads = parsedSplitPages,
                     joinedPairStartPages = parsedJoinPages,
-                    zoomScale = profile.zoomScale,
-                    panOffsetX = profile.panOffsetX,
-                    panOffsetY = profile.panOffsetY,
-                    isAutoCropEnabled = profile.isAutoCropEnabled,
-                    manualCropMargin = profile.manualCropMargin,
+                    zoomScale = effectiveProfile.zoomScale,
+                    panOffsetX = effectiveProfile.panOffsetX,
+                    panOffsetY = effectiveProfile.panOffsetY,
+                    isAutoCropEnabled = effectiveProfile.isAutoCropEnabled,
+                    manualCropMargin = effectiveProfile.manualCropMargin,
                     pinnedPageIndex = restoredPin,
                     hasPrevVolume = prevVol != null,
                     hasNextVolume = nextVol != null,
@@ -266,8 +337,12 @@ class ViewerViewModel(
                 )
             }
 
-            repository.saveReadingProgress(documentUri, resumePage)
+            repository.saveReadingProgress(documentUri, resumePage, effectiveTimestamp)
             triggerPrefetchAround(resumePage)
+
+            if (isSmbDoc && shouldPushToNas) {
+                scheduleDebouncedNasSync()
+            }
 
             // バックグラウンドで目次（Outline）ツリーを抽出（仕様3.4-3）
             launch(Dispatchers.IO) {
@@ -295,11 +370,72 @@ class ViewerViewModel(
         val clamped = newPageIndex.coerceIn(0, state.totalPages - 1)
         if (clamped == state.currentPage) return
 
+        val now = System.currentTimeMillis()
+        currentLastReadTimestamp = now
         _uiState.update { it.copy(currentPage = clamped) }
         viewModelScope.launch {
-            repository.saveReadingProgress(state.documentUri, clamped)
+            repository.saveReadingProgress(state.documentUri, clamped, now)
         }
         triggerPrefetchAround(clamped)
+        if (SmbClientManager.isSmbUri(state.documentUri)) {
+            scheduleDebouncedNasSync()
+        }
+    }
+
+    /**
+     * NAS (SMB) 上のPDFに対する読書位置・表示設定のデバウンス保存。
+     * ページめくりのたびに書き込まず、操作が止まって数秒後 (5秒後) に1回だけ軽量 JSON を NAS へ保存する。
+     */
+    private fun scheduleDebouncedNasSync() {
+        val state = _uiState.value
+        val docUri = state.documentUri
+        if (!SmbClientManager.isSmbUri(docUri) || state.isLoading || state.totalPages <= 0) return
+
+        hasPendingNasSync = true
+        nasSyncDebounceJob?.cancel()
+        nasSyncDebounceJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(NAS_SYNC_DEBOUNCE_MS)
+            val latestState = _uiState.value
+            if (latestState.documentUri != docUri || latestState.isLoading || latestState.totalPages <= 0) {
+                return@launch
+            }
+            val ts = currentLastReadTimestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+            val profile = buildCurrentViewerProfile(latestState)
+            val saved = SmbNasCacheManager.saveSyncState(
+                context = appContext,
+                smbUri = Uri.parse(docUri),
+                lastReadPage = latestState.currentPage,
+                lastReadTimestamp = ts,
+                profile = profile
+            )
+            if (saved && _uiState.value.documentUri == docUri && currentLastReadTimestamp == ts) {
+                hasPendingNasSync = false
+            }
+        }
+    }
+
+    /**
+     * ビューワー終了時や別ファイル切替時に、未送信の変更があれば専用 IO スコープで確実に NAS へフラッシュする。
+     */
+    private fun flushPendingNasSync() {
+        if (!hasPendingNasSync) return
+        val state = _uiState.value
+        val docUri = state.documentUri
+        if (!SmbClientManager.isSmbUri(docUri) || state.isLoading || state.totalPages <= 0) {
+            hasPendingNasSync = false
+            return
+        }
+        nasSyncDebounceJob?.cancel()
+        hasPendingNasSync = false
+        val ts = currentLastReadTimestamp.takeIf { it > 0L } ?: System.currentTimeMillis()
+        val profile = buildCurrentViewerProfile(state)
+        SmbNasCacheManager.saveSyncStateAsync(
+            context = appContext,
+            smbUri = Uri.parse(docUri),
+            lastReadPage = state.currentPage,
+            lastReadTimestamp = ts,
+            profile = profile
+        )
     }
 
     /**
@@ -889,15 +1025,46 @@ class ViewerViewModel(
         _uiState.update { it.copy(isSplitViewMode = !it.isSplitViewMode) }
     }
 
+    /**
+     * ズーム倍率・パン位置の保存。
+     * UI表示には使われないため _uiState.update による画面全体 Recomposition を起こさず、
+     * ViewModel内フィールドに保持したうえで 400ms デバウンスして DB へ永続化する。
+     */
     fun saveZoomAndPan(scale: Float, offsetX: Float, offsetY: Float) {
-        _uiState.update {
-            it.copy(
-                zoomScale = scale,
-                panOffsetX = offsetX,
-                panOffsetY = offsetY
-            )
+        latestZoomScale = scale
+        latestPanOffsetX = offsetX
+        latestPanOffsetY = offsetY
+        zoomPersistDebounceJob?.cancel()
+        zoomPersistDebounceJob = viewModelScope.launch {
+            delay(ZOOM_PERSIST_DEBOUNCE_MS)
+            persistCurrentViewerProfile()
         }
-        persistCurrentViewerProfile()
+    }
+
+    private fun flushPendingZoomPersist() {
+        val job = zoomPersistDebounceJob
+        if (job != null && job.isActive) {
+            job.cancel()
+            val s = _uiState.value
+            if (s.documentUri.isNotBlank() && !s.isLoading && s.totalPages > 0) {
+                val profile = buildCurrentViewerProfile(s)
+                val isSmb = SmbClientManager.isSmbUri(s.documentUri)
+                if (isSmb) {
+                    currentLastReadTimestamp = System.currentTimeMillis()
+                    hasPendingNasSync = true
+                }
+                val ts = currentLastReadTimestamp
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    runCatching {
+                        repository.updateViewerProfile(profile)
+                        if (isSmb && ts > 0L) {
+                            repository.saveReadingProgress(s.documentUri, s.currentPage, ts)
+                        }
+                    }
+                }
+            }
+        }
+        zoomPersistDebounceJob = null
     }
 
     fun toggleHud() {
@@ -932,31 +1099,45 @@ class ViewerViewModel(
         )
     }
 
+    private fun buildCurrentViewerProfile(s: ViewerUiState): ViewerProfileEntity {
+        return ViewerProfileEntity(
+            documentUri = s.documentUri,
+            readingDirection = s.readingDirection.code,
+            isSpreadEnabled = s.isSpreadEnabled,
+            isCoverOffset = s.isCoverOffset,
+            rotationAngle = s.rotationAngle,
+            pageRotationsJson = serializePageRotationsAndSplits(
+                rotations = s.pageSpecificRotations,
+                isAllPagesSplit = s.isAllPagesSplitSpread,
+                splitPages = s.pageSpecificSplitSpreads,
+                joinPages = s.joinedPairStartPages
+            ),
+            zoomScale = latestZoomScale,
+            panOffsetX = latestPanOffsetX,
+            panOffsetY = latestPanOffsetY,
+            isAutoCropEnabled = s.isAutoCropEnabled,
+            manualCropMargin = s.manualCropMargin,
+            pinnedPageIndex = s.pinnedPageIndex ?: -1
+        )
+    }
+
     private fun persistCurrentViewerProfile() {
         val s = _uiState.value
         if (s.documentUri.isBlank()) return
+        val profile = buildCurrentViewerProfile(s)
+        val isSmb = SmbClientManager.isSmbUri(s.documentUri)
+        val updatedTimestamp = if (isSmb) System.currentTimeMillis() else null
+        if (updatedTimestamp != null) {
+            currentLastReadTimestamp = updatedTimestamp
+        }
         viewModelScope.launch {
-            repository.updateViewerProfile(
-                ViewerProfileEntity(
-                    documentUri = s.documentUri,
-                    readingDirection = s.readingDirection.code,
-                    isSpreadEnabled = s.isSpreadEnabled,
-                    isCoverOffset = s.isCoverOffset,
-                    rotationAngle = s.rotationAngle,
-                    pageRotationsJson = serializePageRotationsAndSplits(
-                        rotations = s.pageSpecificRotations,
-                        isAllPagesSplit = s.isAllPagesSplitSpread,
-                        splitPages = s.pageSpecificSplitSpreads,
-                        joinPages = s.joinedPairStartPages
-                    ),
-                    zoomScale = s.zoomScale,
-                    panOffsetX = s.panOffsetX,
-                    panOffsetY = s.panOffsetY,
-                    isAutoCropEnabled = s.isAutoCropEnabled,
-                    manualCropMargin = s.manualCropMargin,
-                    pinnedPageIndex = s.pinnedPageIndex ?: -1
-                )
-            )
+            repository.updateViewerProfile(profile)
+            if (updatedTimestamp != null) {
+                repository.saveReadingProgress(s.documentUri, s.currentPage, updatedTimestamp)
+            }
+        }
+        if (isSmb) {
+            scheduleDebouncedNasSync()
         }
     }
 
@@ -1037,8 +1218,13 @@ class ViewerViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        // ビューワーを閉じたタイミングで未永続化のズーム状態・NAS未送信変更を確実にフラッシュ
+        flushPendingZoomPersist()
+        flushPendingNasSync()
         prefetchJob?.cancel()
         searchJob?.cancel()
+        nasSyncDebounceJob?.cancel()
+        zoomPersistDebounceJob?.cancel()
         renderSession?.close()
         renderSession = null
         synchronized(pageBitmapCache) {
